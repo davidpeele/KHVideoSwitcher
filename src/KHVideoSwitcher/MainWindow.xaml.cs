@@ -98,8 +98,6 @@ public partial class MainWindow : Window
     private WriteableBitmap? _previewBitmap;       // raw wide shot (Camera preview)
     private WriteableBitmap? _scenePreviewBitmap;  // rendered scene preview (Media/OTS)
     private WriteableBitmap? _programBitmap;       // 1920x1080 program output
-    private byte[] _sourceFrame = Array.Empty<byte>();
-    private byte[] _mediaFrame = Array.Empty<byte>();
     private int _renderPending;
     private long _lastFrameCount;
     private volatile bool _vcamOn;
@@ -119,7 +117,6 @@ public partial class MainWindow : Window
 
     private Thread? _composeThread;
     private volatile bool _composeActive;
-    private bool _haveCameraFrame;
     private int _cameraStalledSeconds;
     private bool _cameraRecovering;
 
@@ -130,6 +127,8 @@ public partial class MainWindow : Window
         _statusTimer.Tick += (_, _) => UpdateStatus();
         Loaded += MainWindow_Loaded;
         SizeChanged += (_, _) => LayoutPanes();
+        // Minimized: keep feeding the virtual camera, but stop drawing the on-screen panes.
+        StateChanged += (_, _) => _uiPanesVisible = WindowState != WindowState.Minimized;
         RefreshPresetButtons();
     }
 
@@ -271,7 +270,6 @@ public partial class MainWindow : Window
         _composeActive = false;
         _composeThread?.Join(500);
         _composeThread = null;
-        _haveCameraFrame = false;
     }
 
     private void ComposeLoop()
@@ -298,25 +296,29 @@ public partial class MainWindow : Window
         }
     }
 
+    // Upload callbacks, cached so the 30 fps loop doesn't allocate delegates.
+    private Action<IntPtr, int, int>? _uploadCameraFrame;
+    private Action<IntPtr, int, int>? _uploadMediaFrame;
+    private MediaState _uploadedMediaState;
+
+    private void UploadCameraFrame(IntPtr data, int w, int h) => _compositor.SetCameraFrame(data, w, h, w * 4);
+
+    private unsafe void UploadMediaFrame(IntPtr data, int w, int h)
+    {
+        _compositor.SetMediaFrame(data, w, h, w * 4);
+        _uploadedMediaState = _detector.Analyze(new ReadOnlySpan<byte>((void*)data, w * h * 4), w, h);
+    }
+
     private void ComposeTick()
     {
-        int w = _camera.Width, h = _camera.Height;
-        int size = w * h * 4;
-        if (size == 0)
-            return;
-
-        if (_sourceFrame.Length != size)
-        {
-            _sourceFrame = new byte[size];
-            _haveCameraFrame = false;
-        }
-        // A failed copy (camera hiccup) keeps the previous frame content.
-        if (_camera.TryCopyLatestFrame(_sourceFrame))
-            _haveCameraFrame = true;
-        if (!_haveCameraFrame)
-            return;
-
-        _compositor.SetCameraFrame(_sourceFrame, w, h);
+        // Only NEW frames are uploaded; a repeat costs nothing. (After a GPU
+        // device reset the compositor has no frame, so force a fresh upload.)
+        _uploadCameraFrame ??= UploadCameraFrame;
+        _uploadMediaFrame ??= UploadMediaFrame;
+        if (_camera.TryUseLatestFrame(_compositor.HasCameraFrame ? _cameraSeq : -1, out var camSeq, _uploadCameraFrame))
+            _cameraSeq = camSeq;
+        if (!_compositor.HasCameraFrame)
+            return; // nothing captured yet (a camera hiccup keeps the previous frame)
 
         // Pull the newest media frame if capture is running and fresh.
         MediaState mediaState;
@@ -331,15 +333,22 @@ public partial class MainWindow : Window
             // ever" (nothing captured yet) or a minimized window (which WGC
             // genuinely stops updating) means there's no feed to show.
             bool mediaFresh = _display.LastFrameAgeMs != long.MaxValue && !_display.IsTargetMinimized;
-            if (mediaFresh && _display.TryCopyLatestFrame(ref _mediaFrame, out var mw, out var mh))
+            if (!mediaFresh)
             {
-                _compositor.SetMediaFrame(_mediaFrame, mw, mh);
-                mediaState = _detector.Analyze(_mediaFrame, mw, mh);
+                _compositor.ClearMedia();
+                mediaState = _detector.AnalyzeNoFeed();
+            }
+            else if (_display.TryUseLatestFrame(_compositor.HasMediaFrame ? _mediaSeq : -1, out var mediaSeq, _uploadMediaFrame))
+            {
+                _mediaSeq = mediaSeq;
+                mediaState = _uploadedMediaState;
+            }
+            else if (_compositor.HasMediaFrame)
+            {
+                mediaState = _detector.AnalyzeUnchanged(); // same frame as last tick
             }
             else
             {
-                if (!mediaFresh)
-                    _compositor.ClearMedia();
                 mediaState = _detector.AnalyzeNoFeed();
             }
         }
@@ -372,48 +381,110 @@ public partial class MainWindow : Window
             transition = _transition;
         }
 
-        _compositor.RenderProgram(program, transition);
-
-        if (_vcamOn && _vcamChannel.TryOpenForWrite())
+        // Only produce what someone will actually see: the full 1080p frame
+        // only while the virtual camera is on, the on-screen panes only while
+        // the window isn't minimized (and PREVIEW only outside Compact mode).
+        var previewKind = _previewKind;
+        Scene? previewScene = previewKind == SceneKind.Camera ? null : new Scene(previewKind, _previewState);
+        bool vcamOn = _vcamOn;
+        var outputs = RenderOutputs.None;
+        if (vcamOn)
+            outputs |= RenderOutputs.Program;
+        if (_uiPanesVisible)
         {
-            _vcamChannel.WriteFrame(PtzCompositor.OutWidth, PtzCompositor.OutHeight, PtzCompositor.OutWidth * 4,
-                dest => _compositor.CopyOutputTo(dest, PtzCompositor.OutBytes));
+            outputs |= RenderOutputs.ProgramPane;
+            if (_previewPaneVisible)
+                outputs |= RenderOutputs.PreviewPane;
         }
 
-        // Media/OTS preview needs a rendered frame; Camera preview shows the raw wide shot.
-        var previewKind = _previewKind;
-        if (previewKind != SceneKind.Camera)
-            _compositor.RenderPreview(new Scene(previewKind, _previewState));
+        // Skip the whole render when nothing that affects the picture changed
+        // (no new camera/media frame, same scenes, same settings, no fade).
+        var key = new RenderKey(_cameraSeq, _mediaSeq, _compositor.HasMediaFrame, program, previewScene,
+            outputs, Volatile.Read(ref _settingsVersion));
+        bool rendered = transition is not null || _lastRenderKey != key;
+        if (rendered)
+        {
+            _compositor.Render(program, transition, outputs, previewScene);
+            // A GPU device reset drops the uploaded frames; force a re-render next tick.
+            _lastRenderKey = _compositor.HasCameraFrame ? key : null;
+        }
+
+        if (vcamOn && _vcamChannel.TryOpenForWrite())
+        {
+            // The vcam treats frames older than 2 s as "no signal", so an
+            // unchanged picture is still re-published twice a second.
+            long now = Environment.TickCount64;
+            if (rendered || now - _lastVcamWriteMs >= 500)
+            {
+                _vcamWriter ??= dest => _compositor.CopyOutputTo(dest, PtzCompositor.OutBytes);
+                _vcamChannel.WriteFrame(PtzCompositor.OutWidth, PtzCompositor.OutHeight, PtzCompositor.OutWidth * 4, _vcamWriter);
+                _lastVcamWriteMs = now;
+            }
+        }
+
+        if (!rendered || (outputs & (RenderOutputs.ProgramPane | RenderOutputs.PreviewPane)) == 0)
+            return;
 
         // Coalesce UI renders: drop the notification if one is already queued.
         if (Interlocked.CompareExchange(ref _renderPending, 1, 0) != 0)
             return;
 
-        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
-        {
-            try
-            {
-                if (_previewKind == SceneKind.Camera)
-                    RenderPane(_previewBitmap, bmp => _camera.TryCopyLatestFrame(bmp.BackBuffer, bmp.BackBufferStride * bmp.PixelHeight));
-                else
-                    RenderPane(_scenePreviewBitmap, bmp => _compositor.CopyPreviewTo(bmp.BackBuffer, bmp.BackBufferStride * bmp.PixelHeight));
-                RenderPane(_programBitmap, bmp => _compositor.CopyOutputTo(bmp.BackBuffer, bmp.BackBufferStride * bmp.PixelHeight));
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _renderPending, 0);
-            }
-        });
+        _renderPanesAction ??= RenderPanes;
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, _renderPanesAction);
     }
 
-    private static void RenderPane(WriteableBitmap? bmp, Func<WriteableBitmap, bool> fill)
+    private readonly record struct RenderKey(long CameraSeq, long MediaSeq, bool HasMedia, Scene Program,
+        Scene? Preview, RenderOutputs Outputs, int SettingsVersion);
+
+    private long _cameraSeq = -1;
+    private long _mediaSeq = -1;
+    private RenderKey? _lastRenderKey;
+    private long _lastVcamWriteMs;
+    private int _settingsVersion;
+    private Action<IntPtr>? _vcamWriter;
+    private Action? _renderPanesAction;
+    private volatile bool _uiPanesVisible = true;
+    private volatile bool _previewPaneVisible = true;
+
+    /// <summary>UI thread: copies the freshly rendered half-size pane frames into the on-screen bitmaps.</summary>
+    private void RenderPanes()
+    {
+        try
+        {
+            if (_previewKind == SceneKind.Camera)
+            {
+                // The camera can come back at a different size after a watchdog restart.
+                var (rw, rh) = PtzCompositor.RawPreviewSize(_camera.Width, _camera.Height);
+                if (_previewBitmap is null || _previewBitmap.PixelWidth != rw || _previewBitmap.PixelHeight != rh)
+                {
+                    _previewBitmap = new WriteableBitmap(rw, rh, 96, 96, PixelFormats.Bgra32, null);
+                    PreviewImage.Source = _previewBitmap;
+                }
+                FillPane(_previewBitmap, preview: true, raw: true);
+            }
+            else
+            {
+                FillPane(_scenePreviewBitmap, preview: true, raw: false);
+            }
+            FillPane(_programBitmap, preview: false, raw: false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _renderPending, 0);
+        }
+    }
+
+    private void FillPane(WriteableBitmap? bmp, bool preview, bool raw)
     {
         if (bmp is null)
             return;
         bmp.Lock();
         try
         {
-            if (fill(bmp))
+            bool ok = preview
+                ? _compositor.CopyPreviewPaneTo(bmp.BackBuffer, bmp.PixelWidth, bmp.PixelHeight, bmp.BackBufferStride, raw)
+                : _compositor.CopyProgramPaneTo(bmp.BackBuffer, bmp.PixelWidth, bmp.PixelHeight, bmp.BackBufferStride);
+            if (ok)
                 bmp.AddDirtyRect(new Int32Rect(0, 0, bmp.PixelWidth, bmp.PixelHeight));
         }
         finally
@@ -443,10 +514,11 @@ public partial class MainWindow : Window
             else if (CameraCombo.SelectedItem is CameraInfo cam)
             {
                 StatusText.Text = $"Starting {cam.Name}…";
-                var format = await _camera.StartAsync(cam);
-                _previewBitmap = new WriteableBitmap(_camera.Width, _camera.Height, 96, 96, PixelFormats.Bgra32, null);
-                _scenePreviewBitmap = new WriteableBitmap(PtzCompositor.OutWidth, PtzCompositor.OutHeight, 96, 96, PixelFormats.Bgra32, null);
-                _programBitmap = new WriteableBitmap(PtzCompositor.OutWidth, PtzCompositor.OutHeight, 96, 96, PixelFormats.Bgra32, null);
+                var format = await _camera.StartAsync(cam, _settings.HighDetailCamera);
+                var (rawW, rawH) = PtzCompositor.RawPreviewSize(_camera.Width, _camera.Height);
+                _previewBitmap = new WriteableBitmap(rawW, rawH, 96, 96, PixelFormats.Bgra32, null);
+                _scenePreviewBitmap = new WriteableBitmap(PtzCompositor.PaneWidth, PtzCompositor.PaneHeight, 96, 96, PixelFormats.Bgra32, null);
+                _programBitmap = new WriteableBitmap(PtzCompositor.PaneWidth, PtzCompositor.PaneHeight, 96, 96, PixelFormats.Bgra32, null);
                 ApplyPreviewPaneSource();
                 ProgramImage.Source = _programBitmap;
                 _lastFrameCount = 0;
@@ -678,6 +750,7 @@ public partial class MainWindow : Window
         _compositor.BorderEnabled = _settings.OtsBorderEnabled;
         _compositor.BorderColor = ParseColor(_settings.OtsBorderColor);
         _display.HideBorder = _settings.HideCaptureBorder;
+        Interlocked.Increment(ref _settingsVersion); // re-render with the new look
         ApplyAudioMeterVisibility();
         _settings.Save();
     }
@@ -698,6 +771,7 @@ public partial class MainWindow : Window
         PreviewCol.Width = _compact ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         SpacerCol.Width = new GridLength(_compact ? 0 : 12);
         CompactButton.Content = _compact ? "Full View" : "Compact";
+        _previewPaneVisible = !_compact; // hidden PREVIEW pane: stop rendering it
         LayoutPanes();
     }
 
@@ -1183,7 +1257,7 @@ public partial class MainWindow : Window
             AppLog.Warn($"Camera stalled, restarting: {cam.Name}");
             await _camera.StopAsync();
             await Task.Delay(500);
-            var format = await _camera.StartAsync(cam);
+            var format = await _camera.StartAsync(cam, _settings.HighDetailCamera);
             StatusText.Text = $"Camera recovered: {cam.Name} — {format}";
             AppLog.Info($"Camera recovered: {cam.Name} — {format}");
         }

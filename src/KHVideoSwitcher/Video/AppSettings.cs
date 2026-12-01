@@ -77,6 +77,14 @@ public sealed class AppSettings
     /// <summary>Outline color (hex) for the OTS media inset box.</summary>
     public string OtsBorderColor { get; set; } = "#000000";
 
+    /// <summary>
+    /// False (default): capture the camera at up to 1080p, ~30 fps - matches the
+    /// 1080p30 output and keeps CPU use low. True: use the camera's largest
+    /// mode (e.g. 4K) for sharper digital zoom, at several times the CPU cost.
+    /// Applies the next time the camera is captured.
+    /// </summary>
+    public bool HighDetailCamera { get; set; }
+
     /// <summary>Ask Windows not to draw the capture highlight border (applies when capture starts).</summary>
     public bool HideCaptureBorder { get; set; } = true;
 

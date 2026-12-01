@@ -28,6 +28,9 @@ public sealed class CameraCaptureService
     private byte[] _buffer = Array.Empty<byte>();
     private readonly object _bufferLock = new();
     private long _framesReceived;
+    private long _sequence;      // bumps per stored frame; never reset (unlike _framesReceived)
+    private int _bufferWidth;
+    private int _bufferHeight;
 
     public int Width { get; private set; }
     public int Height { get; private set; }
@@ -50,7 +53,32 @@ public sealed class CameraCaptureService
             .ToList();
     }
 
-    public async Task<CaptureFormat> StartAsync(CameraInfo camera)
+    /// <summary>
+    /// Picks the capture format. Standard (default): the largest frame up to
+    /// 1080p, preferring ~30 fps — the output is 1080p30, so anything bigger or
+    /// faster is decoded, converted and copied only to be thrown away, and a
+    /// 4K or 60 fps webcam mode costs several times the CPU. High detail: the
+    /// largest frame the camera offers (sharper digital zoom, much more CPU).
+    /// </summary>
+    internal static MediaFrameFormat ChooseFormat(IReadOnlyList<MediaFrameFormat> formats, bool highDetail)
+    {
+        var video = formats.Where(f => f.VideoFormat is not null).ToList();
+
+        IEnumerable<MediaFrameFormat> Pick(double minFps, int maxHeight) => video
+            .Where(f => FrameRateOf(f) >= minFps && (maxHeight == 0 || f.VideoFormat.Height <= maxHeight))
+            .OrderByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
+            // Closest to 30 fps wins; on a tie prefer the higher rate (so 30 over 25).
+            .ThenBy(f => Math.Abs(FrameRateOf(f) - 30))
+            .ThenByDescending(FrameRateOf);
+
+        int maxH = highDetail ? 0 : 1080;
+        return Pick(23.9, maxH).FirstOrDefault()
+               ?? Pick(15, maxH).FirstOrDefault()
+               ?? Pick(15, 0).FirstOrDefault()
+               ?? formats.OrderByDescending(FrameRateOf).First();
+    }
+
+    public async Task<CaptureFormat> StartAsync(CameraInfo camera, bool highDetail = false)
     {
         await StopAsync();
 
@@ -66,13 +94,7 @@ public sealed class CameraCaptureService
         var source = _mediaCapture.FrameSources.Values.First(s =>
             s.Info.SourceKind == MediaFrameSourceKind.Color);
 
-        // Highest resolution that still delivers at least 15 fps; ties broken by frame rate.
-        var best = source.SupportedFormats
-            .Where(f => f.VideoFormat is not null && FrameRateOf(f) >= 15)
-            .OrderByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
-            .ThenByDescending(FrameRateOf)
-            .FirstOrDefault()
-            ?? source.SupportedFormats.OrderByDescending(FrameRateOf).First();
+        var best = ChooseFormat(source.SupportedFormats, highDetail);
         await source.SetFormatAsync(best);
 
         Width = (int)best.VideoFormat.Width;
@@ -130,10 +152,31 @@ public sealed class CameraCaptureService
         }
     }
 
+    /// <summary>
+    /// Hands the newest frame to <paramref name="use"/> (pointer, width, height;
+    /// BGRA8, stride = width * 4) WITHOUT copying it, but only if it is newer
+    /// than <paramref name="lastSequence"/> — so an unchanged frame costs
+    /// nothing. The pointer is valid only during the callback, which runs
+    /// under the frame lock: keep it short (an upload, not a render).
+    /// </summary>
+    public unsafe bool TryUseLatestFrame(long lastSequence, out long sequence, Action<IntPtr, int, int> use)
+    {
+        lock (_bufferLock)
+        {
+            sequence = _sequence;
+            if (_buffer.Length == 0 || _sequence == lastSequence ||
+                _bufferWidth <= 0 || _bufferHeight <= 0 || _buffer.Length < _bufferWidth * _bufferHeight * 4)
+                return false;
+            fixed (byte* p = _buffer)
+                use((nint)p, _bufferWidth, _bufferHeight);
+            return true;
+        }
+    }
+
     private void OnFrameArrived(MediaFrameReader sender, MediaFrameArrivedEventArgs args)
     {
         using var frame = sender.TryAcquireLatestFrame();
-        var bitmap = frame?.VideoMediaFrame?.SoftwareBitmap;
+        using var bitmap = frame?.VideoMediaFrame?.SoftwareBitmap;
         if (bitmap is null)
             return;
 
@@ -143,6 +186,9 @@ public sealed class CameraCaptureService
             if (_buffer.Length != size)
                 _buffer = new byte[size];
             bitmap.CopyToBuffer(_buffer.AsBuffer());
+            _bufferWidth = bitmap.PixelWidth;
+            _bufferHeight = bitmap.PixelHeight;
+            _sequence++;
         }
         Interlocked.Increment(ref _framesReceived);
         FrameArrived?.Invoke();

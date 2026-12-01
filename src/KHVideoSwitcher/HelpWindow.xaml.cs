@@ -342,6 +342,8 @@ public partial class HelpWindow : Window
         Body("How long, in milliseconds, a TAKE crossfade takes. Shorter feels snappier; longer feels gentler. 300ms (the default) is a natural, unhurried fade.");
         Sub("Over-the-Shoulder Box Size / Top Margin / Right Margin");
         Body("Controls the size and placement of the picture-in-picture box used by the OTS scene — how big it is, and how far from the top and right edges of the screen.");
+        Sub("High-Detail Camera (More CPU)");
+        Body("Off (the default and recommended): the camera is captured at up to 1080p at about 30 frames per second — the same as what goes out to Zoom — which keeps the computer responsive. On: uses the camera's largest mode (for example 4K) so zooming in stays sharper, but it uses several times more processor power and can make older computers lag. Takes effect the next time you click Capture Camera.");
         Sub("Hide Capture Border");
         Body("Asks Windows not to draw the yellow highlight border around whatever window or screen you're capturing for Media. Leave this on unless you have a reason to see that border yourself.");
         Sub("Shift Camera for OTS / OTS Shift Amount");

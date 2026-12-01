@@ -54,9 +54,12 @@ public sealed class AudioLevelMeterService
 
         var deviceInfo = await DeviceInformation.CreateFromIdAsync(device.Id);
 
+        // SystemDefault (~10 ms) rather than LowestLatency: a level meter redrawn
+        // 30x/second gains nothing from tiny buffers, which only multiply the
+        // audio-thread wakeups (and can be as small as ~3 ms on some drivers).
         var settings = new AudioGraphSettings(AudioRenderCategory.Other)
         {
-            QuantumSizeSelectionMode = QuantumSizeSelectionMode.LowestLatency,
+            QuantumSizeSelectionMode = QuantumSizeSelectionMode.SystemDefault,
         };
         var graphResult = await AudioGraph.CreateAsync(settings);
         if (graphResult.Status != AudioGraphCreationStatus.Success)
@@ -116,11 +119,20 @@ public sealed class AudioLevelMeterService
     /// <summary>Linear (0..1) peak amplitude per channel seen since the last call; clears the accumulator.</summary>
     public float[] TakePeaks()
     {
+        var copy = new float[MaxChannels];
+        TakePeaks(copy);
+        return copy;
+    }
+
+    /// <summary>Allocation-free <see cref="TakePeaks()"/>: fills <paramref name="dest"/> and returns the channel count.</summary>
+    public int TakePeaks(Span<float> dest)
+    {
         lock (_levelLock)
         {
-            var copy = (float[])_peak.Clone();
+            int n = Math.Min(dest.Length, MaxChannels);
+            _peak.AsSpan(0, n).CopyTo(dest);
             Array.Clear(_peak);
-            return copy;
+            return Math.Min(n, Math.Max(_channelCount, 0));
         }
     }
 
@@ -146,16 +158,16 @@ public sealed class AudioLevelMeterService
         var floats = (float*)data;
         var sampleCount = (int)(capacity / sizeof(float));
         var channels = Math.Max(1, _channelCount);
-        var localPeaks = new float[Math.Min(channels, MaxChannels)];
+        Span<float> localPeaks = stackalloc float[Math.Min(channels, MaxChannels)]; // no per-quantum garbage
 
-        for (var i = 0; i < sampleCount; i++)
+        for (var frameStart = 0; frameStart < sampleCount; frameStart += channels)
         {
-            var ch = i % channels;
-            if (ch >= localPeaks.Length)
-                continue;
-            var abs = Math.Abs(floats[i]);
-            if (abs > localPeaks[ch])
-                localPeaks[ch] = abs;
+            for (var ch = 0; ch < localPeaks.Length && frameStart + ch < sampleCount; ch++)
+            {
+                var abs = Math.Abs(floats[frameStart + ch]);
+                if (abs > localPeaks[ch])
+                    localPeaks[ch] = abs;
+            }
         }
 
         lock (_levelLock)

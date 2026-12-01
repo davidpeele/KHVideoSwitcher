@@ -35,6 +35,12 @@ if (args.Length > 0 && args[0].Equals("detecttest", StringComparison.OrdinalIgno
     return;
 }
 
+if (args.Length > 0 && args[0].Equals("perftest", StringComparison.OrdinalIgnoreCase))
+{
+    RunPerfTest(args.Length > 1 ? int.Parse(args[1]) : 300);
+    return;
+}
+
 if (args.Length > 0 && args[0].Equals("channelfuzz", StringComparison.OrdinalIgnoreCase))
 {
     RunChannelFuzzTest();
@@ -744,3 +750,70 @@ static async Task RunCaptureTestAsync(string outputPath, string nameFilter)
     Console.WriteLine($"Saved frame: {fullPath}");
     Console.WriteLine("\nCapture test complete.");
 }
+
+// Compositor cost benchmark: synthetic 1080p camera + media frames, and the
+// compose thread's per-tick work (upload, program + preview render, readback
+// for the virtual camera and both UI panes) timed over N ticks. Reports wall
+// and process CPU time per tick; CPU ms/tick x 30 fps = share of one core.
+static void RunPerfTest(int ticks)
+{
+    Console.WriteLine("=== KH Video Switcher — Compositor Perf Test ===\n");
+    const int w = 1920, h = 1080;
+    var cam = new byte[w * h * 4];
+    var media = new byte[w * h * 4];
+    new Random(1).NextBytes(cam);
+    new Random(2).NextBytes(media);
+    var outBuf = Marshal.AllocHGlobal(KHVideoSwitcher.Video.PtzCompositor.OutBytes);
+    var paneBuf = Marshal.AllocHGlobal(KHVideoSwitcher.Video.PtzCompositor.OutBytes);
+    var ots = new KHVideoSwitcher.Video.Scene(KHVideoSwitcher.Video.SceneKind.OverShoulder,
+        new KHVideoSwitcher.Video.PtzState(0.4, 0.5, 1.6));
+    try
+    {
+        using var compositor = new KHVideoSwitcher.Video.PtzCompositor();
+        void Tick(int i)
+        {
+            cam[i % 4096] ^= 0xFF; // every frame is "new"
+            PerfTick(compositor, cam, media, w, h, ots, outBuf, paneBuf);
+        }
+        for (var i = 0; i < 20; i++)
+            Tick(i); // warm-up
+        var proc = System.Diagnostics.Process.GetCurrentProcess();
+        proc.Refresh();
+        var cpu0 = proc.TotalProcessorTime;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < ticks; i++)
+            Tick(i);
+        sw.Stop();
+        proc.Refresh();
+        var cpu = (proc.TotalProcessorTime - cpu0).TotalMilliseconds;
+        Console.WriteLine($"Backend: {PerfBackend(compositor)}");
+        Console.WriteLine($"{ticks} ticks: wall {sw.Elapsed.TotalMilliseconds / ticks:0.00} ms/tick, CPU {cpu / ticks:0.00} ms/tick");
+        Console.WriteLine($"At 30 fps: ~{cpu / ticks * 30 / 10:0.0}% of one CPU core.");
+    }
+    finally
+    {
+        Marshal.FreeHGlobal(outBuf);
+        Marshal.FreeHGlobal(paneBuf);
+    }
+}
+
+// Worst-case tick (new camera AND new media frame every tick, virtual camera
+// on, both panes visible): uploads straight from the capture buffers, one
+// render pass for program + both panes, the vcam copy, and the UI thread's
+// two half-size pane copies. (Pre-optimization this measured ~24 ms wall /
+// ~55 ms CPU per tick on the dev PC.)
+static void PerfTick(KHVideoSwitcher.Video.PtzCompositor c, byte[] cam, byte[] media, int w, int h,
+    KHVideoSwitcher.Video.Scene scene, IntPtr outBuf, IntPtr paneBuf)
+{
+    const int paneW = KHVideoSwitcher.Video.PtzCompositor.PaneWidth, paneH = KHVideoSwitcher.Video.PtzCompositor.PaneHeight;
+    c.SetCameraFrame(cam, w, h);
+    c.SetMediaFrame(media, w, h);
+    c.Render(scene, null,
+        KHVideoSwitcher.Video.RenderOutputs.Program | KHVideoSwitcher.Video.RenderOutputs.ProgramPane | KHVideoSwitcher.Video.RenderOutputs.PreviewPane,
+        scene);
+    c.CopyOutputTo(outBuf, KHVideoSwitcher.Video.PtzCompositor.OutBytes);
+    c.CopyProgramPaneTo(paneBuf, paneW, paneH, paneW * 4);
+    c.CopyPreviewPaneTo(paneBuf, paneW, paneH, paneW * 4, raw: false);
+}
+
+static string PerfBackend(KHVideoSwitcher.Video.PtzCompositor c) => c.BackendName;

@@ -34,6 +34,7 @@ public partial class SettingsWindow : Window
         _loading = false;
         UpdateLabels();
         UpdateHideBorderTag();
+        UpdateHighDetailTag();
         UpdateOtsShiftTag();
         UpdateFullScreenFirstTag();
         UpdateShowAudioMeterTag();
@@ -151,6 +152,22 @@ public partial class SettingsWindow : Window
             HideBorderTag.BorderBrush = divider;
         }
         HideBorderStateRun.Text = _settings.HideCaptureBorder ? "ON" : "OFF";
+    }
+
+    private void HighDetailTag_Click(object sender, RoutedEventArgs e)
+    {
+        _settings.HighDetailCamera = !_settings.HighDetailCamera;
+        UpdateHighDetailTag();
+        _onChanged();
+    }
+
+    private void UpdateHighDetailTag()
+    {
+        var on = _settings.HighDetailCamera;
+        HighDetailTag.Background = on ? (System.Windows.Media.Brush)Application.Current.Resources["AccentBrush"] : System.Windows.Media.Brushes.Transparent;
+        HighDetailTag.Foreground = (System.Windows.Media.Brush)Application.Current.Resources[on ? "BgBrush" : "TextBrush"];
+        HighDetailTag.BorderBrush = (System.Windows.Media.Brush)Application.Current.Resources[on ? "AccentBrush" : "DividerBrush"];
+        HighDetailStateRun.Text = on ? "ON" : "OFF";
     }
 
     private void OtsShiftTag_Click(object sender, RoutedEventArgs e)

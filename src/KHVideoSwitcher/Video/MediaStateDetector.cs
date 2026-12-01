@@ -77,12 +77,10 @@ public sealed class MediaStateDetector
     public bool HasStock => _stock is not null;
 
     /// <summary>Classifies the given BGRA media frame and returns the debounced state.</summary>
-    public MediaState Analyze(byte[] bgra, int width, int height)
+    public MediaState Analyze(ReadOnlySpan<byte> bgra, int width, int height)
     {
         lock (_lock)
         {
-            long now = Environment.TickCount64;
-
             var current = _latestIsA ? _gridB : _gridA; // write into the older buffer
             SampleLumaGrid(bgra, width, height, current);
             var previous = _latestIsA ? _gridA : _gridB;
@@ -95,6 +93,33 @@ public sealed class MediaStateDetector
             _latestIsA = !_latestIsA;
             var hadPrev = _havePrev;
             _havePrev = true;
+
+            return Classify(current, hadPrev, movedCells);
+        }
+    }
+
+    /// <summary>
+    /// Same result as <see cref="Analyze"/> on an identical repeat of the last
+    /// frame (zero moved cells), without re-sampling it. Call on ticks where the
+    /// capture delivered no new frame — static screens deliver none at all.
+    /// </summary>
+    public MediaState AnalyzeUnchanged()
+    {
+        lock (_lock)
+        {
+            if (!_havePrev)
+                return Debounce(_candidate, Environment.TickCount64);
+            LastMotion = 0;
+            var latest = _latestIsA ? _gridA : _gridB;
+            return Classify(latest, hadPrev: true, movedCells: 0);
+        }
+    }
+
+    // Caller holds _lock.
+    private MediaState Classify(byte[] current, bool hadPrev, int movedCells)
+    {
+        {
+            long now = Environment.TickCount64;
 
             bool moving = hadPrev && movedCells >= MovedCellsNeeded;
             if (moving)
@@ -203,7 +228,7 @@ public sealed class MediaStateDetector
         return _active;
     }
 
-    private static void SampleLumaGrid(byte[] bgra, int width, int height, byte[] grid)
+    private static void SampleLumaGrid(ReadOnlySpan<byte> bgra, int width, int height, byte[] grid)
     {
         for (var gy = 0; gy < GridH; gy++)
         {
