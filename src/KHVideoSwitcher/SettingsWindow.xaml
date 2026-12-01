@@ -94,6 +94,11 @@
         </Border>
 
         <StackPanel Margin="0,0,0,20">
+            <Button x:Name="HighDetailTag" Style="{StaticResource StatusTagStyle}" Margin="0,0,0,8" HorizontalAlignment="Left"
+                    Click="HighDetailTag_Click"
+                    ToolTip="OFF (recommended): the camera is captured at up to 1080p, 30 fps - the same as the output - which keeps the computer responsive. ON: uses the camera's largest mode (e.g. 4K) for sharper digital zoom, but uses several times more processor power. Applies the next time the camera is captured.">
+                <TextBlock><Run Text="HIGH-DETAIL CAMERA (MORE CPU) · "/><Run x:Name="HighDetailStateRun" Text="OFF"/></TextBlock>
+            </Button>
             <Button x:Name="HideBorderTag" Style="{StaticResource StatusTagStyle}" Margin="0,0,0,8" HorizontalAlignment="Left"
                     Click="HideBorderTag_Click"
                     ToolTip="Asks Windows not to draw the yellow border around the captured window/display. Applies the next time Capture is started.">

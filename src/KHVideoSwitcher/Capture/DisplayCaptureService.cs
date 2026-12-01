@@ -41,6 +41,7 @@ public sealed class DisplayCaptureService : IDisposable
     private int _width;
     private int _height;
     private long _lastFrameMs;
+    private long _sequence; // bumps per captured frame; never reset
 
     public bool IsRunning => _session is not null;
     public int Width => _width;
@@ -325,11 +326,43 @@ public sealed class DisplayCaptureService : IDisposable
                 _width = copyW;
                 _height = copyH;
                 _lastFrameMs = Environment.TickCount64;
+                _sequence++;
             }
         }
         finally
         {
             _context.Object.Unmap(_staging.Object, 0);
+        }
+    }
+
+    /// <summary>True once at least one frame has been captured since Start.</summary>
+    public bool HasFrame
+    {
+        get
+        {
+            lock (_lock)
+                return _buffer.Length > 0 && _lastFrameMs != 0;
+        }
+    }
+
+    /// <summary>
+    /// Hands the newest frame to <paramref name="use"/> (pointer, width, height;
+    /// BGRA8, stride = width * 4) WITHOUT copying it, but only if it is newer
+    /// than <paramref name="lastSequence"/>. Screen content is often static for
+    /// minutes (a still image, the yeartext), so skipping unchanged frames saves
+    /// a full-frame copy + upload per tick. The pointer is valid only during the
+    /// callback, which runs under the frame lock.
+    /// </summary>
+    public unsafe bool TryUseLatestFrame(long lastSequence, out long sequence, Action<IntPtr, int, int> use)
+    {
+        lock (_lock)
+        {
+            sequence = _sequence;
+            if (_buffer.Length == 0 || _sequence == lastSequence || _width <= 0 || _height <= 0)
+                return false;
+            fixed (byte* p = _buffer)
+                use((nint)p, _width, _height);
+            return true;
         }
     }
 

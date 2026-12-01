@@ -94,13 +94,18 @@ public partial class MainWindow
         var dt = Math.Min(0.2, (now - _lastMeterTick).TotalSeconds);
         _lastMeterTick = now;
 
-        var linearPeaks = _audioMeter.IsRunning ? _audioMeter.TakePeaks() : Array.Empty<float>();
+        Span<float> linearPeaks = stackalloc float[AudioLevelMeterService.MaxChannels];
+        int channelCount = _audioMeter.IsRunning ? _audioMeter.TakePeaks(linearPeaks) : 0;
+
+        // Nobody can see the meter: keep draining peaks but skip all UI work.
+        if (!_settings.ShowAudioMeter || WindowState == WindowState.Minimized)
+            return;
 
         for (var ch = 0; ch < 2; ch++)
         {
             // A mono input drives both bars so a single line-in still reads as a
             // meter instead of leaving one side permanently blank.
-            var sample = linearPeaks.Length > 0 ? (double)linearPeaks[Math.Min(ch, linearPeaks.Length - 1)] : 0.0;
+            var sample = channelCount > 0 ? (double)linearPeaks[Math.Min(ch, channelCount - 1)] : 0.0;
             var peakDb = sample > 0.0
                 ? Math.Clamp(20.0 * Math.Log10(sample) + _settings.AudioMeterGainDb, MeterFloorDb, 0.0)
                 : MeterFloorDb;
@@ -167,13 +172,22 @@ public partial class MainWindow
         var peakMark = channel == 0 ? MeterPeakL : MeterPeakR;
         var readout = channel == 0 ? MeterReadoutL : MeterReadoutR;
 
+        // Only touch properties whose value actually changes: each Width/Margin
+        // set triggers a WPF layout pass, and a silent input would otherwise
+        // re-lay-out the meter 30 times a second for nothing.
         var fillFraction = Math.Clamp((displayDb - MeterFloorDb) / -MeterFloorDb, 0.0, 1.0);
-        fill.Width = fillFraction * _meterTrackWidth;
+        var fillWidth = Math.Round(fillFraction * _meterTrackWidth);
+        if (fill.Width != fillWidth)
+            fill.Width = fillWidth;
 
         var peakFraction = Math.Clamp((peakDb - MeterFloorDb) / -MeterFloorDb, 0.0, 1.0);
-        peakMark.Margin = new Thickness(Math.Max(0, peakFraction * _meterTrackWidth - 1), 0, 0, 0);
+        var peakLeft = Math.Round(Math.Max(0, peakFraction * _meterTrackWidth - 1));
+        if (peakMark.Margin.Left != peakLeft)
+            peakMark.Margin = new Thickness(peakLeft, 0, 0, 0);
 
-        readout.Text = peakDb <= MeterFloorDb ? "-∞" : peakDb.ToString("0.0");
+        var text = peakDb <= MeterFloorDb ? "-∞" : peakDb.ToString("0.0");
+        if (readout.Text != text)
+            readout.Text = text;
     }
 
     private async Task ShutdownAudioMeterAsync()
